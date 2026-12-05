@@ -352,6 +352,94 @@ group("Convert.fromDisplay ↔ toDisplay round-trip");
   log("typed display re-parses to the same display value across full ranges" + (detail ? " (" + detail + ")" : ""), allOk);
 }
 
+/* ---- 11. _sig3 truncation is immune to binary floating-point error ---- */
+group("Convert._sig3 — exact 3-significant-figure truncation");
+{
+  // 2.3 * 100 === 229.99999999999997 in IEEE doubles; a bare floor shows 2.29.
+  log("_sig3(1150/500) → 2.3, _sig3(2070/1000) → 2.07, _sig3(4140/1000) → 4.14",
+    Convert._sig3(1150 / 500) === 2.3 && Convert._sig3(2070 / 1000) === 2.07 && Convert._sig3(4140 / 1000) === 4.14);
+  log("genuine truncation still truncates: 1.494 → 1.49, 1234 → 1230, 0.02968 → 0.0296",
+    Convert._sig3(1.494) === 1.49 && Convert._sig3(1234) === 1230 && Convert._sig3(0.02968) === 0.0296);
+
+  // Every reachable reverb time, checked against integer arithmetic.
+  const exact = (num, den) => {            // floor(num/den) to 3 sig figs, in BigInt
+    if (num === 0) return 0;
+    const mag = Math.floor(Math.log10(num / den)), e = 2 - mag;
+    let n = BigInt(num), d = BigInt(den);
+    if (e >= 0) n *= 10n ** BigInt(e); else d *= 10n ** BigInt(-e);
+    return Number(n / d) / Math.pow(10, e);
+  };
+  let ok = true, detail = "";
+  for (let tf = 1; tf <= 60 && ok; tf++) {
+    for (const rt of DATA.REVERB_TIMES) {
+      const got = Convert._sig3(tf * rt / 500), want = exact(tf * rt, 500);
+      if (Math.abs(got - want) > 1e-9) { ok = false; detail = `tf ${tf} × ${rt}: ${got} ≠ ${want}`; break; }
+    }
+  }
+  for (let v = 0; v <= 255 && ok; v++) {
+    const got = Convert._sig3(v * 18 / 1000), want = exact(v * 18, 1000);
+    if (Math.abs(got - want) > 1e-9) { ok = false; detail = `gate ${v * 18} ms: ${got} ≠ ${want}`; }
+  }
+  log("all time-factor × Table 11 products and all gate times match integer math" + (detail ? " (" + detail + ")" : ""), ok);
+
+  // End to end: Concert Hall SIZE raw 511 → time factor 25; RT entry 20 (46) → 2.3 s.
+  const rt = DATA.LAYOUTS.concertHall[1].params[0];
+  log("Concert Hall SIZE 511, RT LOW raw 516 → 2.3 s",
+    Convert.toDisplay(rt, 516, { type: 7, sizeRaw: 511 }).text === "2.3 s");
+}
+
+/* ---- 12. fromDisplay: typed units, unparseable text, effective limits -- */
+group("Convert.fromDisplay — units, rejects, current limits");
+{
+  const meta = (layout, name, row) => {
+    for (const g of DATA.LAYOUTS[layout]) if (row == null || g.row === row)
+      for (const e of g.params) if (e.name === name) return e;
+    throw new Error("no meta " + name);
+  };
+  const typed = (m, text, ctx) => { const r = Convert.fromDisplay(m, text, ctx); return r == null ? null : Convert.toDisplay(m, r, ctx).text; };
+  const ch = { type: 7, sizeRaw: 512 };
+
+  const hc = meta("concertHall", "HC");
+  log("HC: '5 kHz' → 4.85 kHz, '5k' → 4.85 kHz, '530 Hz' → 530 Hz, '5280' → 5.28 kHz",
+    typed(hc, "5 kHz", ch) === "4.85 kHz" && typed(hc, "5k", ch) === "4.85 kHz" &&
+    typed(hc, "530 Hz", ch) === "530 Hz" && typed(hc, "5280", ch) === "5.28 kHz");
+
+  const gate = meta("concertHall", "GATE TIME");
+  log("GATE: '1.5 s' → 1.49 s, '1500 ms' → 1.49 s, '90' → 90 ms, 'off' → OFF",
+    typed(gate, "1.5 s", ch) === "1.49 s" && typed(gate, "1500 ms", ch) === "1.49 s" &&
+    typed(gate, "90", ch) === "90 ms" && typed(gate, "off", ch) === "OFF");
+
+  const pan = meta("chorusEcho", "V1 PAN"), panR = meta("resonantChords", "V1 PAN");
+  log("PAN: '20 L' → 20L, '20 r' → 20R, '-20' → 20L; panR '20 L' → 20L, 'ctr' → CTR",
+    typed(pan, "20 L", { type: 4 }) === "20L" && typed(pan, "20 r", { type: 4 }) === "20R" &&
+    typed(pan, "-20", { type: 4 }) === "20L" && typed(panR, "20 L", { type: 6 }) === "20L" &&
+    typed(pan, "ctr", { type: 4 }) === "CTR");
+
+  const bv = meta("chorusEcho", "V1 DLY");
+  log("BPM voice delay: '12/24' → 12/24 beat (first number wins)", typed(bv, "12/24", { type: 12 }) === "12/24 beat");
+
+  const mix = meta("concertHall", "MIX"), pit = meta("resonantChords", "V1 PITCH");
+  log("unparseable text returns null: '', 'abc', a bare number on a note-name param",
+    Convert.fromDisplay(mix, "", ch) === null && Convert.fromDisplay(mix, "abc", ch) === null &&
+    Convert.fromDisplay(pit, "5", { type: 6 }) === null);
+
+  // Rich Plate on V2.0 uses the richReverb layout (SIZE meta 493–531) but its
+  // own size limits 491–532: typing must reach both ends.
+  const size = meta("richReverb", "SIZE"), c9 = { type: 9, sizeRaw: 512 };
+  log("Rich Plate (V2.0) SIZE: '5.6 m' → raw 491, '34.7' → raw 532",
+    Convert.fromDisplay(size, "5.6 m", c9) === 491 && Convert.fromDisplay(size, "34.7", c9) === 532);
+
+  // Reflection delays: the size-dependent maximum exceeds the static rawMax.
+  const refl = meta("concertHall", "REFL L1", 4), c0 = { type: 7, sizeRaw: 488 };
+  log("Concert Hall REFL L1 delay at min size: '396 ms' → 396 ms, '864' → 864 ms",
+    typed(refl, "396 ms", c0) === "396 ms" && typed(refl, "864", c0) === "864 ms");
+
+  // Whatever is typed, the result stays inside the current limits.
+  const c49 = { type: 7, sizeRaw: 537 }, lim = Convert.limitsFor(refl, c49);
+  const far = Convert.fromDisplay(refl, "9999", c49);
+  log("out-of-range typing clamps to the current maximum", far === lim.rawMax);
+}
+
 /* ---- summary --------------------------------------------------------- */
 const sum = document.getElementById("summary");
 sum.textContent = `${passed} passed, ${failed} failed`;

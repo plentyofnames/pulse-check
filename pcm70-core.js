@@ -298,12 +298,17 @@
     },
 
     // Truncate to 3 significant figures (matches the manual's displayed values).
+    // The epsilon absorbs binary floating-point error: 2.3 * 100 is
+    // 229.99999999999997, which a bare floor would turn into 2.29. Every value
+    // fed in here is a small-denominator rational, so 1e-9 never crosses a
+    // genuine digit boundary.
     _sig3(x) {
       if (x === 0) return 0;
       const neg = x < 0; x = Math.abs(x);
       const mag = Math.floor(Math.log10(x));
-      const f = Math.pow(10, 2 - mag);
-      let v = Math.floor(x * f) / f;
+      let v;
+      if (mag > 2) { const p = Math.pow(10, mag - 2); v = Math.floor(x / p + 1e-9) * p; }
+      else { const f = Math.pow(10, 2 - mag); v = Math.floor(x * f + 1e-9) / f; }
       return neg ? -v : v;
     },
 
@@ -446,24 +451,60 @@
       }
     },
 
-    // Nearest legal raw for a typed display string. Exact text match wins for
-    // enums; otherwise nearest numeric display value, clamped to current limits.
+    // The number a typed string means, in the unit toDisplay's `num` uses for
+    // this kind (Hz, ms, s, signed pan). NaN when the text holds no number.
+    // Takes the FIRST number, so "12/24 beat" reads as 12.
+    _typedTarget(meta, clean, ctx) {
+      const m = clean.replace(/,/g, "").match(/-?\d*\.?\d+/);
+      if (!m) return NaN;
+      let t = parseFloat(m[0]);
+      const u = clean.toLowerCase();
+      const bpmActive = this._isBpm(ctx.type) && !!meta.bpm;
+      switch (meta.kind) {
+        case "freq":                                    // num is Hz
+          if (/k/.test(u)) t *= 1000;
+          break;
+        case "gate": case "predelay": case "delay": case "delaylin": // num is ms
+          if (!bpmActive && /s/.test(u) && !/ms/.test(u)) t *= 1000;
+          break;
+        case "rtime": case "revtime":                   // num is seconds
+          if (/ms/.test(u)) t /= 1000;
+          break;
+        case "pan": case "panR": {                      // num is signed; L/R picks the side
+          const left = /l/.test(u), right = /r/.test(u);
+          if (left !== right) {
+            const mag = Math.abs(t);
+            // "pan" shows L for negative num, "panR" shows L for positive num
+            t = ((meta.kind === "pan") === left) ? -mag : mag;
+          }
+          break;
+        }
+      }
+      return t;
+    },
+
+    // Nearest legal raw for a typed display string, or null when the text is
+    // neither an exact display string nor a number this parameter can show
+    // (the caller leaves the value alone). Exact text match wins; otherwise
+    // the nearest numeric display value. Searches the CURRENT limits — they
+    // differ from meta.rawMin/rawMax for SIZE (per-type) and for the
+    // size-dependent predelay / reflection-delay maxima.
     fromDisplay(meta, text, ctx) {
       const limits = this.limitsFor(meta, ctx);
       const clean = String(text).trim();
-      const target = parseFloat(clean.replace(/,/g, "").replace(/[^0-9.\-]/g, ""));
+      if (!clean) return null;
+      const target = this._typedTarget(meta, clean, ctx);
       const hasNum = isFinite(target);
-      let best = limits.rawMin, bestErr = Infinity, exact = null;
-      for (let raw = meta.rawMin; raw <= meta.rawMax; raw++) {
+      let best = null, bestErr = Infinity;
+      for (let raw = limits.rawMin; raw <= limits.rawMax; raw++) {
         const d = this.toDisplay(meta, raw, ctx);
-        if (d.text.toUpperCase() === clean.toUpperCase()) { exact = raw; break; }
+        if (d.text.toUpperCase() === clean.toUpperCase()) return raw;
         if (hasNum && d.num != null) {
           const e = Math.abs(d.num - target);
           if (e < bestErr) { bestErr = e; best = raw; }
         }
       }
-      let raw = exact != null ? exact : best;
-      return Math.max(limits.rawMin, Math.min(limits.rawMax, raw));
+      return best;
     },
   };
 

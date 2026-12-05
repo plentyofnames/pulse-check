@@ -541,6 +541,7 @@ const Midi = {
   _coalesced: new Map(), // coalesceKey -> index into _queue
   _pumpTimer: null,
   _pending: null,        // { match(parsed):bool, resolve, reject, timer }
+  _reqChain: Promise.resolve(), // tail of the serialised request() chain
 
   async connect() {
     if (!navigator.requestMIDIAccess) {
@@ -661,21 +662,28 @@ const Midi = {
   },
 
   // Send a request, resolve with the first parsed reply that matches.
-  request(bytes, { match, timeoutMs = 1500, retries = 1 } = {}) {
+  // There is ONE pending-reply slot, so requests are serialised: each waits
+  // for the previous one to settle before it is sent.
+  request(bytes, opts = {}) {
+    const run = () => this._requestNow(bytes, opts);
+    const p = this._reqChain.then(run, run);
+    this._reqChain = p.catch(() => {});
+    return p;
+  },
+
+  _requestNow(bytes, { match, timeoutMs = 1500, retries = 1 } = {}) {
     return new Promise((resolve, reject) => {
       let attempts = 0;
       const attempt = () => {
         attempts++;
-        this._pending = {
-          match,
-          resolve,
-          reject,
-          timer: setTimeout(() => {
-            this._pending = null;
-            if (attempts <= retries) attempt();
-            else reject(new Error("MIDI request timed out"));
-          }, timeoutMs),
-        };
+        const entry = { match, resolve, reject, timer: null };
+        entry.timer = setTimeout(() => {
+          if (this._pending !== entry) return; // slot is no longer ours — leave it
+          this._pending = null;
+          if (attempts <= retries) attempt();
+          else reject(new Error("MIDI request timed out"));
+        }, timeoutMs);
+        this._pending = entry;
         this.sendNow(bytes);
       };
       attempt();
@@ -877,7 +885,7 @@ const UI = {
   // M1: Get requests the active dump and logs the decoded result. Store/render
   // wiring (replaceProgram) arrives in M3; Put/Store in M4.
   initTransfer() {
-    document.getElementById("btnGet").addEventListener("click", async () => {
+    document.getElementById("btnGet").addEventListener("click", () => this._exclusive("Get", async () => {
       if (!Midi.out || !Midi.in) return;
       const ch = Midi.channel();
       const req = Sysex.buildDumpRequest(ch, { stored: false, reg: 50 });
@@ -887,15 +895,16 @@ const UI = {
           match: (p) => p.kind === "bulk" && !p.stored,
           timeoutMs: 1500, retries: 1,
         });
-        if (!reply.checksumOk) { Log.info("⚠ dump checksum mismatch — not loaded (see RX line)."); return; }
+        if (!(reply.checksumOk && reply.data167)) { Log.info("⚠ dump checksum or length mismatch — not loaded (see RX line)."); return; }
         if (this.applyDump(reply, { kind: "scratch", id: null }))
           Log.info(`Loaded active dump: ${Store.typeInfo().name}.`);
       } catch (e) {
         Log.info("Get failed: " + e.message);
       }
-    });
+    }));
     document.getElementById("btnPut").addEventListener("click", () => {
       if (!Midi.out) { Log.info("Put: no MIDI out selected."); return; }
+      if (this._isBusy("Put")) return;
       if (this.blockV3Send()) return;
       const data = Codec.encodeProgram(Store.prog);
       Midi.enqueue(Sysex.buildBulkData(Midi.channel(), { stored: false, reg: 50, data167: data }));
@@ -904,10 +913,36 @@ const UI = {
     this.updateTransferButtons(); // reflect offline state on load
   },
 
+  // One hardware conversation at a time. Loads, Get, Store and the sweeps all
+  // read or replace the unit's active buffer, so letting two interleave makes
+  // each read the other's program.
+  _busy: false,
+  _isBusy(what) {
+    if (!(this._busy || Librarian.sweeping)) return false;
+    Log.info(`${what}: another transfer is still running — try again when it finishes.`);
+    return true;
+  },
+  async _exclusive(what, fn) {
+    if (this._isBusy(what)) return;
+    this._busy = true;
+    try { return await fn(); } finally { this._busy = false; }
+  },
+
+  // Only effect programs (types 4–14) have a layout. Anything else — an
+  // unused slot, a non-effect program, a foreign .syx — cannot be shown or
+  // edited, and must never reach Store.replaceProgram.
+  _editable(prog, what) {
+    if (DATA.PROGRAM_TYPES[prog.type]) return true;
+    Log.info(`⚠ ${what}: program type ${prog.type} is not an editable effect algorithm — not loaded.`);
+    return false;
+  },
+
   // Apply a parsed bulk dump into the working copy (confirm if dirty).
   applyDump(parsed, origin) {
+    const prog = Codec.decodeProgram(parsed.data167);
+    if (!this._editable(prog, "Dump")) return false;
     if (Store.dirty && !window.confirm("Discard unsaved edits and load this program?")) return false;
-    Store.replaceProgram(Codec.decodeProgram(parsed.data167), { origin, dirty: false });
+    Store.replaceProgram(prog, { origin, dirty: false });
     this.auditProgram();
     return true;
   },
@@ -939,7 +974,8 @@ const UI = {
   // AUTOLOAD off, manual 5-3) → wait out the load (audio mutes; the old CPU
   // needs real time) → Get the active dump. The dump is authoritative; its
   // matrix position tells us whether the Program Change was honored.
-  async loadPreset(p) {
+  loadPreset(p) { return this._exclusive("Preset load", () => this._loadPreset(p)); },
+  async _loadPreset(p) {
     if (Store.dirty && !window.confirm(`Discard edits and load preset ${p.num} ${p.name}?`)) return;
     const origin = { kind: "preset", id: p.num };
 
@@ -980,10 +1016,14 @@ const UI = {
       // preset 3.0 (2026-07-17), so they don't identify the loaded program.
       const nameMatch = prog.name.trim().toUpperCase() === p.name.trim().toUpperCase();
       const typeMatch = prog.type === p.type;
-      if (!nameMatch && !typeMatch && attempt === 1) {
+      // Retry on ANY name mismatch: a matching type proves nothing on the
+      // first read, because the program we just Put (still in the buffer if
+      // the unit is slow) is often the same algorithm as the preset.
+      if (!nameMatch && attempt === 1) {
         Log.info(`Dump still shows "${prog.name.trim()}" — giving the unit more time…`);
         continue;
       }
+      if (!this._editable(prog, "Preset load")) return;
       // Load whatever the unit actually runs (it is the truth), but say so.
       Store.replaceProgram(prog, { origin: (nameMatch || typeMatch) ? origin : { kind: "scratch", id: null }, dirty: false });
       this.auditProgram();
@@ -1134,20 +1174,43 @@ const UI = {
 
   // Load a hardware register: audibly on the unit (PC 0–49 + Get) when
   // connected, from the cache when offline.
-  async loadRegister(i) {
+  loadRegister(i) { return this._exclusive("Register load", () => this._loadRegister(i)); },
+  async _loadRegister(i) {
     const label = Librarian.regLabel(i);
-    const info = Librarian.regInfo(i);
-    if (info && info.empty) { Log.info(`Register ${label} is empty.`); return; }
-    if (Store.dirty && !window.confirm(`Discard edits and load register ${label}?`)) return;
+    const online = !!(Midi.out && Midi.in);
+    let info = Librarian.regInfo(i);
     const origin = { kind: "register", id: i };
+    const confirmDiscard = () => !Store.dirty || window.confirm(`Discard edits and load register ${label}?`);
 
-    if (!(Midi.out && Midi.in)) {
+    if (!online) {
       if (!info) { Log.info(`Register ${label} not cached — connect MIDI and sweep.`); return; }
-      Store.replaceProgram(Codec.decodeProgram(Librarian.regs[i].data), { origin, dirty: false });
+      if (info.empty) { Log.info(`Register ${label} is empty.`); return; }
+      if (!this._editable(info.prog, `Register ${label}`)) return;
+      if (!confirmDiscard()) return;
+      Store.replaceProgram(info.prog, { origin, dirty: false });
       this.auditProgram();
       Log.info(`Opened cached register ${label} (offline).`);
       return;
     }
+
+    // Read the register itself first (stored dump). It is the only reliable
+    // record of what the register holds: the active buffer read back after
+    // the Program Change below is whatever the unit is running, which is our
+    // own Put if the unit ignored the Program Change. The cache is filled
+    // from this reply and never from the active buffer.
+    let stored;
+    try {
+      stored = await Midi.request(Sysex.buildDumpRequest(Midi.channel(), { stored: true, reg: i }),
+        { match: (m) => m.kind === "bulk" && m.stored && m.reg === i, timeoutMs: 1500, retries: 1 });
+    } catch (e) { Log.info(`Register load: no stored-dump reply (${e.message}).`); return; }
+    if (!(stored.checksumOk && stored.data167)) { Log.info("Register dump checksum failed — not loaded."); return; }
+    Librarian.regs[i] = { data: stored.data167, ts: Date.now() };
+    Librarian._saveRegs();
+    this.renderLibrarian();
+    info = Librarian.regInfo(i);
+    if (info.empty) { Log.info(`Register ${label} is empty.`); return; }
+    if (!this._editable(info.prog, `Register ${label}`)) return;
+    if (!confirmDiscard()) return;
 
     if (!this.blockV3Send()) {
       Log.info("Sending Put to ensure a loadable state…");
@@ -1165,17 +1228,16 @@ const UI = {
       } catch (e) { Log.info(`Register load: no dump reply (${e.message}).`); return; }
       if (!(reply.checksumOk && reply.data167)) { Log.info("Register dump checksum failed — not loaded."); return; }
       const prog = Codec.decodeProgram(reply.data167);
-      const expect = info ? info.prog.name.trim().toUpperCase() : null;
-      const match = expect == null || prog.name.trim().toUpperCase() === expect;
+      const expect = info.prog.name.trim().toUpperCase();
+      const match = prog.name.trim().toUpperCase() === expect;
       if (!match && attempt === 1) {
         Log.info(`Dump still shows "${prog.name.trim()}" — giving the unit more time…`);
         continue;
       }
+      if (!this._editable(prog, "Register load")) return;
       Store.replaceProgram(prog, { origin: match ? origin : { kind: "scratch", id: null }, dirty: false });
       this.auditProgram();
       if (match) {
-        Librarian.regs[i] = { data: reply.data167, ts: Date.now() };
-        Librarian._saveRegs();
         Log.info(`Loaded register ${label} "${prog.name.trim()}" (${Store.typeInfo().name}).`);
       } else {
         Log.info(`⚠ Unit returned "${prog.name.trim()}" instead of register ${label} ("${expect}").`);
@@ -1187,8 +1249,10 @@ const UI = {
   // Load a library entry into the editor and (editor-is-master) push it to the
   // unit's active buffer so it is audible.
   loadLibrary(entry) {
-    if (Store.dirty && !window.confirm(`Discard edits and load "${entry.name}"?`)) return;
+    if (this._isBusy("Library load")) return;
     const prog = Codec.decodeProgram(Librarian._fromB64(entry.b64));
+    if (!this._editable(prog, `Library entry "${entry.name}"`)) return;
+    if (Store.dirty && !window.confirm(`Discard edits and load "${entry.name}"?`)) return;
     Store.replaceProgram(prog, { origin: { kind: "library", id: entry.id }, dirty: false });
     this.auditProgram();
     if (Midi.out && !this.blockV3Send()) {
@@ -1348,10 +1412,20 @@ const UI = {
       val.appendChild(input);
       input.focus(); input.select();
       let done = false; // Enter commits and repaints, which then fires blur — run once
+      // Commit only a real edit. Blur fires on every click-away, so untouched
+      // or empty text must leave the stored raw alone: re-parsing the display
+      // would move clamped out-of-range values (factory data has them) to the
+      // range edge, mark the program edited and transmit. A cell that was
+      // rebuilt under us (program replaced mid-edit) is dropped the same way.
       const commit = () => {
         if (done) return; done = true;
-        const raw = Convert.fromDisplay(meta, input.value, Store.ctx());
-        this._commit(meta, raw);
+        if (!val.isConnected) return;
+        const text = input.value.trim();
+        if (text && text.toUpperCase() !== cur.trim().toUpperCase()) {
+          const raw = Convert.fromDisplay(meta, text, Store.ctx());
+          if (raw == null) Log.info(`"${text}" is not a value ${meta.name} can take — left unchanged.`);
+          else if (raw !== Store.prog.words[meta.word]) this._commit(meta, raw);
+        }
         paint();
       };
       const cancel = () => { if (done) return; done = true; paint(); };
@@ -1467,6 +1541,16 @@ const UI = {
     let startY = 0, startVal = 0, dragging = false;
     // No 0 in the hardware encoding; ±1 is the neutral crossing point.
     const clamp = (s) => { s = Math.round(s); s = Math.max(-128, Math.min(128, s)); return s === 0 ? 1 : s; };
+    // Relative steps walk the zero-less scale …, −2, −1, +1, +2, …: crossing
+    // the gap costs nothing, so −1 is one step below +1 (clamp alone would
+    // bounce 0 back to +1 and trap the value on the positive side).
+    const step = (d) => {
+      const cur = getVal();
+      let s = cur + d;
+      if (cur > 0 && s <= 0) s -= 1;
+      else if (cur < 0 && s >= 0) s += 1;
+      setVal(Math.max(-128, Math.min(128, s)));
+    };
     const onMove = (e) => {
       if (!dragging) return;
       const fine = e.shiftKey ? 0.1 : 1;
@@ -1478,11 +1562,11 @@ const UI = {
       e.preventDefault(); dragging = true; startY = e.clientY; startVal = getVal();
       window.addEventListener("mousemove", onMove); window.addEventListener("mouseup", onUp);
     });
-    knob.addEventListener("wheel", (e) => { e.preventDefault(); setVal(clamp(getVal() + (e.deltaY < 0 ? 1 : -1))); }, { passive: false });
+    knob.addEventListener("wheel", (e) => { e.preventDefault(); step(e.deltaY < 0 ? 1 : -1); }, { passive: false });
     knob.addEventListener("dblclick", () => setVal(1)); // reset to neutral (+1; encoding has no 0)
     knob.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowUp" || e.key === "ArrowRight") { e.preventDefault(); setVal(clamp(getVal() + (e.shiftKey ? 10 : 1))); }
-      else if (e.key === "ArrowDown" || e.key === "ArrowLeft") { e.preventDefault(); setVal(clamp(getVal() - (e.shiftKey ? 10 : 1))); }
+      if (e.key === "ArrowUp" || e.key === "ArrowRight") { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
+      else if (e.key === "ArrowDown" || e.key === "ArrowLeft") { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
     });
   },
 };
@@ -1532,31 +1616,36 @@ const Librarian = {
   },
 
   // Read all 50 registers (paced; ≥30 ms between stored dumps per manual).
+  // Resolves with { ok, failed: [register indices not read] }, or null when
+  // the sweep could not start. A failed register keeps its old cache entry.
   async sweep() {
-    if (this.sweeping) return;
-    if (!(Midi.out && Midi.in)) { Log.info("Sweep: connect MIDI first."); return; }
+    if (UI._isBusy("Sweep")) return null;
+    if (!(Midi.out && Midi.in)) { Log.info("Sweep: connect MIDI first."); return null; }
     this.sweeping = true;
     UI.renderLibrarian();
     Log.info("Sweeping registers 0.0–4.9…");
-    let ok = 0, fail = 0;
+    let ok = 0;
+    const failed = [];
     for (let i = 0; i < 50; i++) {
       try {
         const reply = await Midi.request(Sysex.buildDumpRequest(Midi.channel(), { stored: true, reg: i }),
           { match: (m) => m.kind === "bulk" && m.stored && m.reg === i, timeoutMs: 1200, retries: 1 });
         if (reply.checksumOk && reply.data167) { this.regs[i] = { data: reply.data167, ts: Date.now() }; ok++; }
-        else fail++;
-      } catch (e) { fail++; }
+        else failed.push(i);
+      } catch (e) { failed.push(i); }
       await sleep(SEND_INTERVAL_MS);
       UI.renderLibrarian();
     }
     this.sweeping = false;
     this._saveRegs();
     UI.renderLibrarian();
-    Log.info(`Sweep done: ${ok} registers read${fail ? `, ${fail} failed` : ""}.`);
+    Log.info(`Sweep done: ${ok} registers read${failed.length ? `, ${failed.length} failed` : ""}.`);
+    return { ok, failed };
   },
 
   // Permanent save: stored bulk dump, then read the register back and compare.
-  async storeToRegister(i) {
+  storeToRegister(i) { return UI._exclusive("Store", () => this._storeToRegister(i)); },
+  async _storeToRegister(i) {
     if (!(Midi.out && Midi.in)) { Log.info("Store: connect MIDI first."); return; }
     if (UI.blockV3Send()) return;
     const label = this.regLabel(i);
@@ -1604,7 +1693,7 @@ const Librarian = {
   // Parse any .syx buffer: every valid PCM 70 bulk dump becomes a library entry.
   importBuffer(buf, label) {
     const bytes = new Uint8Array(buf);
-    let i = 0, added = 0, empty = 0, bad = 0;
+    let i = 0, added = 0, empty = 0, bad = 0, unknown = 0;
     while (i < bytes.length) {
       if (bytes[i] !== 0xf0) { i++; continue; }
       let j = i + 1;
@@ -1616,6 +1705,7 @@ const Librarian = {
       if (!(parsed.checksumOk && parsed.data167)) { bad++; continue; }
       const prog = Codec.decodeProgram(parsed.data167);
       if (prog.type === 0) { empty++; continue; } // unused register slot
+      if (!DATA.PROGRAM_TYPES[prog.type]) { unknown++; continue; } // no layout — not editable
       this.lib.push({
         id: `L${Date.now().toString(36)}_${this.lib.length}_${added}`,
         name: (prog.name || "UNNAMED").trim() || "UNNAMED",
@@ -1630,6 +1720,7 @@ const Librarian = {
     UI.renderLibrarian();
     Log.info(`Import ${label}: ${added} programs added` +
       (empty ? `, ${empty} empty slots skipped` : "") +
+      (unknown ? `, ${unknown} with an unknown program type skipped` : "") +
       (bad ? `, ${bad} failed checksum` : "") + ".");
   },
 
@@ -1638,7 +1729,7 @@ const Librarian = {
   // Change, Get the active dump, save it to the library. Audio hiccups on
   // every load; the pre-sweep working copy is re-sent to the unit afterwards.
   async sweepPresets() {
-    if (this.sweeping) return;
+    if (UI._isBusy("Preset sweep")) return;
     if (!(Midi.out && Midi.in)) { Log.info("Preset sweep: connect MIDI first."); return; }
     this.sweeping = true;
     UI.renderLibrarian();
@@ -1661,7 +1752,7 @@ const Librarian = {
           prog = Codec.decodeProgram(data);
           match = prog.name.trim().toUpperCase() === p.name.trim().toUpperCase();
         }
-        if (prog && data && (match || prog.type === p.type)) {
+        if (prog && data && DATA.PROGRAM_TYPES[prog.type] && (match || prog.type === p.type)) {
           const src = `preset ${p.num}`;
           const entry = {
             id: `L${Date.now().toString(36)}_${p.pc}`,
@@ -1713,7 +1804,7 @@ const Librarian = {
   // sweep to verify. Registers live in battery RAM — this is the recovery
   // path after a ROM swap or battery failure.
   async restoreBank(buf, label) {
-    if (this.sweeping) return;
+    if (UI._isBusy("Restore")) return;
     if (!(Midi.out && Midi.in)) { Log.info("Restore: connect MIDI first."); return; }
     const bytes = new Uint8Array(buf);
     const found = [];
@@ -1752,14 +1843,21 @@ const Librarian = {
     }
   },
 
-  // Full-bank .syx download from the register cache (sweeps first if needed).
+  // Full-bank .syx download. Connected: ALWAYS sweeps first — the cache is
+  // only what the editor last saw, and the unit never reports front-panel
+  // stores, so a cached bank can be silently out of date. Offline: writes the
+  // cache and says how old it is.
   async backup() {
-    let missing = this.regs.filter(e => !e).length;
-    if (missing && Midi.out && Midi.in) {
-      Log.info(`Backup: ${missing} registers not cached — sweeping first…`);
-      await this.sweep();
-      missing = this.regs.filter(e => !e).length;
+    if (UI._isBusy("Backup")) return;
+    const online = !!(Midi.out && Midi.in);
+    let failed = [];
+    if (online) {
+      Log.info("Backup: reading all 50 registers from the unit first…");
+      const res = await this.sweep();
+      if (!res) { Log.info("Backup: sweep could not start — nothing written."); return; }
+      failed = res.failed;
     }
+    const missing = this.regs.filter(e => !e).length;
     if (missing === 50) { Log.info("Backup: no register data — sweep the unit first."); return; }
     const parts = [];
     this.regs.forEach((e, i) => {
@@ -1773,6 +1871,16 @@ const Librarian = {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     Log.info(`Backup: wrote ${parts.length} registers to ${fn}` + (missing ? ` (${missing} slots missing)` : "") + ".");
+    const stale = failed.filter(i => this.regs[i]);
+    if (stale.length) {
+      Log.info(`⚠ Backup: ${stale.length} registers could not be read (${stale.map(i => this.regLabel(i)).join(", ")}) — ` +
+        `the file holds their previously cached contents, which may be out of date.`);
+    }
+    if (!online) {
+      const oldest = Math.min(...this.regs.filter(Boolean).map(e => e.ts || 0));
+      Log.info(`⚠ Backup: written from the offline cache (oldest entry read ${oldest ? new Date(oldest).toLocaleString() : "at an unknown time"}) — ` +
+        `anything stored on the unit since then is NOT in the file. Connect MIDI and back up again to be sure.`);
+    }
   },
 };
 
